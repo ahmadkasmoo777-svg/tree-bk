@@ -252,12 +252,17 @@ app.get('/api/chat/enabled', (req, res) => {
   res.json({ enabled: db.siteSettings.chatEnabled });
 });
 
-app.post('/api/chat/enabled', authMiddleware, (req, res) => {
+app.post('/api/chat/enabled', (req, res) => {
+  // The visitor bundle checks chat status via POST with no body; allow public read.
+  // Admin toggles send { enabled: boolean } and require authentication.
   if (req.body.enabled !== undefined) {
-    db.siteSettings.chatEnabled = req.body.enabled;
-    db.siteSettings.is_chat_enabled = req.body.enabled ? 1 : 0;
+    return authMiddleware(req, res, () => {
+      db.siteSettings.chatEnabled = req.body.enabled;
+      db.siteSettings.is_chat_enabled = req.body.enabled ? 1 : 0;
+      saveToFile();
+      res.json({ enabled: db.siteSettings.chatEnabled });
+    });
   }
-  saveToFile();
   res.json({ enabled: db.siteSettings.chatEnabled });
 });
 
