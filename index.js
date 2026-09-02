@@ -16,9 +16,17 @@ const path = require('path');
 const app = express();
 const server = http.createServer(app);
 
-// ==================== Disk Persistence ====================
+// ==================== Persistence (Postgres with JSON-file fallback) ====================
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'db.json');
+const DATABASE_URL = process.env.DATABASE_URL || process.env.POSTGRES_URL || '';
+const USE_DB = !!DATABASE_URL;
+
+const PERSISTED_KEYS = [
+  'admins', 'users', 'formSubmissions', 'chatMessages',
+  'blockedIps', 'archivedUsers', 'siteSettings',
+  'preferences', 'policies', 'liveUpdates',
+];
 
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
@@ -26,53 +34,192 @@ function ensureDataDir() {
   }
 }
 
-function saveToFile() {
+function snapshotDb() {
+  return {
+    admins: db.admins.map(a => ({ id: a.id, username: a.username, password: a.password, role: a.role, createdAt: a.createdAt })),
+    users: db.users,
+    formSubmissions: db.formSubmissions,
+    chatMessages: db.chatMessages,
+    blockedIps: db.blockedIps,
+    archivedUsers: db.archivedUsers,
+    siteSettings: db.siteSettings,
+    preferences: db.preferences,
+    policies: db.policies,
+    liveUpdates: db.liveUpdates,
+  };
+}
+
+function applySnapshot(saved) {
+  if (!saved || typeof saved !== 'object') return;
+  if (saved.admins) db.admins = saved.admins;
+  if (saved.users) db.users = saved.users;
+  if (saved.formSubmissions) db.formSubmissions = saved.formSubmissions;
+  if (saved.chatMessages) db.chatMessages = saved.chatMessages;
+  if (saved.blockedIps) db.blockedIps = saved.blockedIps;
+  if (saved.archivedUsers) db.archivedUsers = saved.archivedUsers;
+  if (saved.siteSettings) db.siteSettings = { ...db.siteSettings, ...saved.siteSettings };
+  if (saved.preferences) db.preferences = saved.preferences;
+  if (saved.policies) db.policies = saved.policies;
+  if (saved.liveUpdates) db.liveUpdates = saved.liveUpdates;
+}
+
+// ---- File backend (dev fallback) ----
+function saveToFileImpl() {
   try {
     ensureDataDir();
-    const dataToSave = {
-      admins: db.admins.map(a => ({ id: a.id, username: a.username, password: a.password, role: a.role, createdAt: a.createdAt })),
-      users: db.users,
-      formSubmissions: db.formSubmissions,
-      chatMessages: db.chatMessages,
-      blockedIps: db.blockedIps,
-      archivedUsers: db.archivedUsers,
-      siteSettings: db.siteSettings,
-      preferences: db.preferences,
-      policies: db.policies,
-      liveUpdates: db.liveUpdates,
-    };
-    fs.writeFileSync(DATA_FILE, JSON.stringify(dataToSave, null, 2), 'utf8');
+    fs.writeFileSync(DATA_FILE, JSON.stringify(snapshotDb(), null, 2), 'utf8');
   } catch (err) {
     console.error('Error saving data to disk:', err.message);
   }
 }
 
-function loadFromFile() {
+function loadFromFileImpl() {
   try {
     if (fs.existsSync(DATA_FILE)) {
       const raw = fs.readFileSync(DATA_FILE, 'utf8');
-      const saved = JSON.parse(raw);
-      if (saved.admins) db.admins = saved.admins;
-      if (saved.users) db.users = saved.users;
-      if (saved.formSubmissions) db.formSubmissions = saved.formSubmissions;
-      if (saved.chatMessages) db.chatMessages = saved.chatMessages;
-      if (saved.blockedIps) db.blockedIps = saved.blockedIps;
-      if (saved.archivedUsers) db.archivedUsers = saved.archivedUsers;
-      if (saved.siteSettings) db.siteSettings = { ...db.siteSettings, ...saved.siteSettings };
-      if (saved.preferences) db.preferences = saved.preferences;
-      if (saved.policies) db.policies = saved.policies;
-      if (saved.liveUpdates) db.liveUpdates = saved.liveUpdates;
+      applySnapshot(JSON.parse(raw));
       console.log(`Data loaded from disk: ${db.formSubmissions.length} submissions, ${Object.keys(db.users).length} users, ${Object.keys(db.chatMessages).length} chats`);
-    } else {
-      console.log('No saved data found, starting fresh.');
+      return true;
     }
+    console.log('No saved data file found.');
+    return false;
   } catch (err) {
     console.error('Error loading data from disk:', err.message);
+    return false;
   }
 }
 
-// Auto-save every 30 seconds
+// ---- Postgres backend ----
+let pgPool = null;
+if (USE_DB) {
+  const { Pool } = require('pg');
+  const needsSsl = /sslmode=require|railway|render|neon|supabase|amazonaws/i.test(DATABASE_URL);
+  pgPool = new Pool({
+    connectionString: DATABASE_URL,
+    ssl: needsSsl ? { rejectUnauthorized: false } : false,
+    max: 5,
+  });
+  pgPool.on('error', (err) => console.error('pg pool error:', err.message));
+}
+
+async function ensureSchema() {
+  if (!pgPool) return;
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS kv_store (
+      key TEXT PRIMARY KEY,
+      value JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+}
+
+async function loadFromDbImpl() {
+  if (!pgPool) return false;
+  try {
+    const { rows } = await pgPool.query('SELECT key, value FROM kv_store');
+    if (rows.length === 0) return false;
+    const snap = {};
+    for (const r of rows) snap[r.key] = r.value;
+    applySnapshot(snap);
+    console.log(`Data loaded from Postgres: ${db.formSubmissions.length} submissions, ${Object.keys(db.users).length} users, ${Object.keys(db.chatMessages).length} chats`);
+    return true;
+  } catch (err) {
+    console.error('Error loading data from Postgres:', err.message);
+    return false;
+  }
+}
+
+let saveTimer = null;
+let saveInFlight = null;
+let saveQueued = false;
+
+async function doSaveToDb() {
+  if (!pgPool) return;
+  const snap = snapshotDb();
+  let client;
+  try {
+    client = await pgPool.connect();
+  } catch (err) {
+    console.error('Error acquiring Postgres connection:', err.message);
+    return;
+  }
+  try {
+    await client.query('BEGIN');
+    for (const key of PERSISTED_KEYS) {
+      const value = snap[key];
+      if (value === undefined) continue;
+      await client.query(
+        `INSERT INTO kv_store (key, value, updated_at)
+         VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        [key, JSON.stringify(value)]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch {}
+    console.error('Error saving data to Postgres:', err.message);
+  } finally {
+    client.release();
+  }
+}
+
+
+function scheduleSaveToDb() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(async () => {
+    saveTimer = null;
+    if (saveInFlight) { saveQueued = true; return; }
+    saveInFlight = (async () => {
+      try { await doSaveToDb(); } finally {
+        saveInFlight = null;
+        if (saveQueued) { saveQueued = false; scheduleSaveToDb(); }
+      }
+    })();
+  }, 500);
+}
+
+// ---- Public API (unchanged signatures used across the codebase) ----
+function saveToFile() {
+  if (pgPool) return scheduleSaveToDb();
+  return saveToFileImpl();
+}
+
+function loadFromFile() {
+  // Kept for compatibility; real load happens in initPersistence() before listen.
+  if (!pgPool) return loadFromFileImpl();
+}
+
+
+async function initPersistence() {
+  if (USE_DB) {
+    try {
+      await ensureSchema();
+      const loaded = await loadFromDbImpl();
+      if (!loaded && fs.existsSync(DATA_FILE)) {
+        console.log('Migrating existing db.json into Postgres (one-time)...');
+        loadFromFileImpl();
+        await doSaveToDb();
+        console.log('Migration to Postgres complete.');
+      }
+      return;
+    } catch (err) {
+      console.error('Postgres init failed, falling back to file storage:', err.message);
+      try { await pgPool.end(); } catch {}
+      pgPool = null;
+      loadFromFileImpl();
+      return;
+    }
+  } else {
+
+    console.warn('DATABASE_URL not set — using local JSON file storage (data will not persist across redeploys).');
+    loadFromFileImpl();
+  }
+}
+
+// Auto-save every 30 seconds (safety net)
 setInterval(saveToFile, 30000);
+
 
 const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production';
 const PORT = process.env.PORT || 3000;
@@ -106,11 +253,9 @@ const db = {
   liveUpdates: [],
 };
 
-// Load saved data from disk
-loadFromFile();
-
-// Initialize default admin
+// Load saved data (Postgres if DATABASE_URL is set, else JSON file) then init admin
 (async () => {
+  await initPersistence();
   if (!db.admins.find(a => a.username === ADMIN_USERNAME)) {
     const hash = await bcrypt.hash(ADMIN_PASSWORD, 10);
     db.admins.push({
@@ -121,10 +266,12 @@ loadFromFile();
       createdAt: new Date().toISOString(),
     });
     console.log(`Admin user "${ADMIN_USERNAME}" initialized.`);
+    saveToFile();
   } else {
-    console.log(`Admin user "${ADMIN_USERNAME}" already exists (loaded from disk).`);
+    console.log(`Admin user "${ADMIN_USERNAME}" already exists (loaded from storage).`);
   }
 })();
+
 
 // ==================== Blocked IP helper ====================
 function isIpBlocked(ip) {
