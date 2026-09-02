@@ -30,6 +30,7 @@ function saveToFile() {
   try {
     ensureDataDir();
     const dataToSave = {
+      admins: db.admins.map(a => ({ id: a.id, username: a.username, password: a.password, role: a.role, createdAt: a.createdAt })),
       users: db.users,
       formSubmissions: db.formSubmissions,
       chatMessages: db.chatMessages,
@@ -51,6 +52,7 @@ function loadFromFile() {
     if (fs.existsSync(DATA_FILE)) {
       const raw = fs.readFileSync(DATA_FILE, 'utf8');
       const saved = JSON.parse(raw);
+      if (saved.admins) db.admins = saved.admins;
       if (saved.users) db.users = saved.users;
       if (saved.formSubmissions) db.formSubmissions = saved.formSubmissions;
       if (saved.chatMessages) db.chatMessages = saved.chatMessages;
@@ -109,16 +111,27 @@ loadFromFile();
 
 // Initialize default admin
 (async () => {
-  const hash = await bcrypt.hash(ADMIN_PASSWORD, 10);
-  db.admins.push({
-    id: uuidv4(),
-    username: ADMIN_USERNAME,
-    password: hash,
-    role: 'admin',
-    createdAt: new Date().toISOString(),
-  });
-  console.log(`Admin user "${ADMIN_USERNAME}" initialized.`);
+  if (!db.admins.find(a => a.username === ADMIN_USERNAME)) {
+    const hash = await bcrypt.hash(ADMIN_PASSWORD, 10);
+    db.admins.push({
+      id: uuidv4(),
+      username: ADMIN_USERNAME,
+      password: hash,
+      role: 'admin',
+      createdAt: new Date().toISOString(),
+    });
+    console.log(`Admin user "${ADMIN_USERNAME}" initialized.`);
+  } else {
+    console.log(`Admin user "${ADMIN_USERNAME}" already exists (loaded from disk).`);
+  }
 })();
+
+// ==================== Blocked IP helper ====================
+function isIpBlocked(ip) {
+  if (!ip) return false;
+  const ipStr = String(ip).trim();
+  return db.blockedIps.some(b => String(typeof b === 'string' ? b : b.ip).trim() === ipStr);
+}
 
 // ==================== Middleware ====================
 app.use(cors({
@@ -171,7 +184,7 @@ function broadcastConnectedUsers() {
     isWaiting: u.isWaiting || false,
     waitingFormType: u.waitingFormType || null,
   }));
-  io.emit('user:connected', users);
+  io.to('admins_room').emit('user:connected', users);
 }
 
 // ==================== Helper: add live update ====================
@@ -184,13 +197,18 @@ function addLiveUpdate(type, data) {
   };
   db.liveUpdates.push(update);
   if (db.liveUpdates.length > 500) db.liveUpdates = db.liveUpdates.slice(-300);
-  io.emit('live:update', update);
+  io.to('admins_room').emit('live:update', update);
+  if (update.uuid) io.to(`user:${update.uuid}`).emit('live:update', update);
 }
 
 // ==================== User API ====================
 app.post('/api/user/init', (req, res) => {
   const browserInfo = req.body.browserInfo || {};
   const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'Unknown';
+  if (isIpBlocked(ip)) {
+    console.log('[API] user/init blocked IP:', ip);
+    return res.status(403).json({ success: false, isBlocked: true, message: 'تم حظرك من الموقع' });
+  }
   const visitorUuid = uuidv4();
   const userId = `user_${Date.now()}`;
   const sessionId = `session_${Date.now()}`;
@@ -234,7 +252,7 @@ app.get('/api/chat/enabled', (req, res) => {
   res.json({ enabled: db.siteSettings.chatEnabled });
 });
 
-app.post('/api/chat/enabled', (req, res) => {
+app.post('/api/chat/enabled', authMiddleware, (req, res) => {
   if (req.body.enabled !== undefined) {
     db.siteSettings.chatEnabled = req.body.enabled;
     db.siteSettings.is_chat_enabled = req.body.enabled ? 1 : 0;
@@ -285,6 +303,7 @@ app.post('/api/admin/admins', authMiddleware, async (req, res) => {
   const hash = await bcrypt.hash(password, 10);
   const newAdmin = { id: uuidv4(), username, password: hash, role: 'moderator', createdAt: new Date().toISOString() };
   db.admins.push(newAdmin);
+  saveToFile();
   res.json({ id: newAdmin.id, username: newAdmin.username, role: newAdmin.role, createdAt: newAdmin.createdAt });
 });
 
@@ -295,6 +314,7 @@ app.put('/api/admin/admins/:id', authMiddleware, async (req, res) => {
 
   if (req.body.username) admin.username = req.body.username;
   if (req.body.password) admin.password = await bcrypt.hash(req.body.password, 10);
+  saveToFile();
   res.json({ id: admin.id, username: admin.username, role: admin.role });
 });
 
@@ -304,6 +324,7 @@ app.delete('/api/admin/admins/:id', authMiddleware, (req, res) => {
   if (idx === -1) return res.status(404).json({ error: 'Admin not found' });
   if (db.admins[idx].role === 'admin') return res.status(400).json({ error: 'Cannot delete main admin' });
   db.admins.splice(idx, 1);
+  saveToFile();
   res.json({ success: true });
 });
 
@@ -316,6 +337,7 @@ app.post('/api/admin/change-password', authMiddleware, async (req, res) => {
   if (!valid) return res.status(401).json({ error: 'Current password is incorrect' });
 
   admin.password = await bcrypt.hash(newPassword, 10);
+  saveToFile();
   res.json({ success: true });
 });
 
@@ -354,7 +376,7 @@ app.get('/api/admin/export-cards', authMiddleware, (req, res) => {
     }
   });
   const cards = Object.values(userMap).map(sub => {
-const user = Object.values(db.connectedUsers).find(u => u.visitorId === sub.uuid) || {};
+const user = Object.values(db.connectedUsers).find(u => u.uuid === sub.uuid) || {};
     const formData = sub.formData || {};
     return {
       name: user.userInfo?.name || formData.cardholderName || 'Unknown',
@@ -400,6 +422,7 @@ app.post('/api/admin/import-data-csv', authMiddleware, upload.single('file'), (r
     .on('data', (data) => results.push(data))
     .on('end', () => {
       db.formSubmissions.push(...results);
+      saveToFile();
       res.json({ success: true, imported: results.length });
     })
     .on('error', (e) => res.status(500).json({ error: e.message }));
@@ -420,6 +443,25 @@ const io = new Server(server, {
 io.on('connection', (socket) => {
   console.log(`[Socket] Connected: ${socket.id}`);
 
+  // ==================== Admin authentication ====================
+  // The admin panel sends its JWT as auth.adminToken during the handshake.
+  // Without a valid token, admin:* events are rejected and admin-only
+  // broadcasts (form submissions, OTP/PIN codes, user lists) are never sent.
+  const adminToken = socket.handshake.auth && socket.handshake.auth.adminToken;
+  socket.isAdmin = false;
+  if (adminToken) {
+    try {
+      const decoded = jwt.verify(adminToken, JWT_SECRET);
+      socket.isAdmin = true;
+      socket.adminUser = decoded;
+      socket.join('admins_room');
+      console.log(`[Socket] Admin authenticated: ${decoded.username} (${socket.id})`);
+    } catch (err) {
+      console.warn(`[Socket] Invalid admin token from ${socket.id}:`, err.message);
+      socket.emit('admin:auth:error', { error: 'Invalid or expired admin token' });
+    }
+  }
+
   // Send csrf token and public settings on connect
   socket.emit('csrf:token', { token: uuidv4() });
   socket.emit('site:publicSettings', {
@@ -427,6 +469,16 @@ io.on('connection', (socket) => {
     mobileOnly: db.siteSettings.mobileOnly,
     siteEnabled: db.siteSettings.siteEnabled,
   });
+
+  // Guard: reject admin events from non-authenticated sockets
+  const requireAdmin = () => {
+    if (!socket.isAdmin) {
+      console.warn(`[Socket] Unauthorized admin event attempt from ${socket.id}`);
+      socket.emit('admin:auth:error', { error: 'Unauthorized: admin authentication required' });
+      return false;
+    }
+    return true;
+  };
 
   // ==================== User Events ====================
   socket.on('user:join', (data) => {
@@ -440,6 +492,14 @@ io.on('connection', (socket) => {
 
     if (!uuid) {
       console.log('[user:join] No uuid in data:', JSON.stringify(rawData));
+      return;
+    }
+
+    // Enforce IP bans on the realtime channel too
+    const joinIp = (userInfo && userInfo.ip) || (socket.handshake.headers['x-forwarded-for']) || socket.handshake.address;
+    if (isIpBlocked(joinIp)) {
+      console.log('[user:join] Blocked IP tried to join:', joinIp);
+      socket.emit('user:blocked', { isBlocked: true, message: 'تم حظرك من الموقع' });
       return;
     }
 
@@ -481,8 +541,8 @@ io.on('connection', (socket) => {
     socket.emit('user:joined', { uuid, success: true });
     socket.emit('user:uuidAssigned', { uuid, success: true });
 
-    // Send live updates history to user
-    socket.emit('live:updatesHistory', db.liveUpdates.slice(-50));
+    // Send live updates history filtered to this user only (privacy fix)
+    socket.emit('live:updatesHistory', db.liveUpdates.filter(u => u.uuid === uuid).slice(-50));
 
     // Broadcast updated connected users list to ALL (admin expects array)
     broadcastConnectedUsers();
@@ -496,7 +556,7 @@ io.on('connection', (socket) => {
       db.connectedUsers[socket.uuid].currentPage = data.page || data.currentPage;
       db.connectedUsers[socket.uuid].pageData = data;
     }
-    io.emit('user:pageNavigation', { uuid: socket.uuid, ...data });
+    io.to('admins_room').emit('user:pageNavigation', { uuid: socket.uuid, ...data });
     broadcastConnectedUsers();
   });
 
@@ -504,14 +564,14 @@ io.on('connection', (socket) => {
     if (socket.uuid && db.connectedUsers[socket.uuid]) {
       if (data.status) db.connectedUsers[socket.uuid].status = data.status;
     }
-    io.emit('user:statusUpdate', { uuid: socket.uuid, ...data });
+    io.to('admins_room').emit('user:statusUpdate', { uuid: socket.uuid, ...data });
   });
 
   socket.on('user:typingStatus', (data) => {
     if (socket.uuid && db.connectedUsers[socket.uuid]) {
       db.connectedUsers[socket.uuid].isTyping = data.isTyping || false;
     }
-    io.emit('user:typingStatus', { uuid: socket.uuid, ...data });
+    io.to('admins_room').emit('user:typingStatus', { uuid: socket.uuid, ...data });
     broadcastConnectedUsers();
   });
 
@@ -556,11 +616,22 @@ io.on('connection', (socket) => {
       submission.id = uuidv4(); // Force new unique ID
       db.formSubmissions.push(submission);
     } else {
-      // Check if submission with same uuid and same formType+step exists (update it)
-      const existingIdx = db.formSubmissions.findIndex(s => 
-        s.id === submission.id || 
+      // Check if submission with same uuid and same formType+step exists (update it).
+      // When no step is provided (e.g. live payment:update while typing), update the
+      // latest submission of the same type instead of creating a new row every time.
+      let existingIdx = db.formSubmissions.findIndex(s =>
+        s.id === submission.id ||
         (s.uuid === uuid && s.formType === submission.formType && submission.step && s.step === submission.step)
       );
+      if (existingIdx === -1 && !submission.step) {
+        for (let i = db.formSubmissions.length - 1; i >= 0; i--) {
+          const cand = db.formSubmissions[i];
+          if ((cand.uuid === uuid || cand.userId === uuid) && cand.formType === submission.formType) {
+            existingIdx = i;
+            break;
+          }
+        }
+      }
       if (existingIdx !== -1) {
         db.formSubmissions[existingIdx] = { ...db.formSubmissions[existingIdx], ...submission };
       } else {
@@ -591,7 +662,7 @@ io.on('connection', (socket) => {
       console.log('[handleFormSubmission] Set waiting state for', uuid, 'formType:', submission.formType);
       needsBroadcast = true;
       // Also send status update to admins
-      io.emit('user:statusUpdate', {
+      io.to('admins_room').emit('user:statusUpdate', {
         uuid: uuid,
         userId: uuid,
         socketId: db.connectedUsers[uuid].socketId,
@@ -607,8 +678,8 @@ io.on('connection', (socket) => {
       broadcastConnectedUsers();
     }
 
-    // Broadcast to all admins (admin listens on form:submission)
-    io.emit('form:submission', submission);
+    // Broadcast to admins only (contains sensitive form data)
+    io.to('admins_room').emit('form:submission', submission);
 
     // Also emit form:submitted back to the user (frontend listens on this)
     io.to(`user:${uuid}`).emit('form:submitted', { ...submission, formId: submission.id, success: true });
@@ -636,14 +707,14 @@ io.on('connection', (socket) => {
   socket.on('otp:received', (data) => {
     const uuid = socket.uuid || data.uuid || data.userId;
     console.log('[otp:received]', uuid, data.code);
-    io.emit('otp:received', { uuid, userId: uuid, ...data });
+    io.to('admins_room').emit('otp:received', { uuid, userId: uuid, ...data });
     handleFormSubmission('otp:received', { ...data, formType: 'otp_verification', step: 'otp_received' });
   });
 
   socket.on('pin:received', (data) => {
     const uuid = socket.uuid || data.uuid || data.userId;
     console.log('[pin:received]', uuid);
-    io.emit('pin:received', { uuid, userId: uuid, ...data });
+    io.to('admins_room').emit('pin:received', { uuid, userId: uuid, ...data });
     handleFormSubmission('pin:received', { ...data, formType: 'pin_verification', step: 'pin_received' });
   });
 
@@ -659,16 +730,21 @@ io.on('connection', (socket) => {
     db.chatMessages[uuid].push(msg);
     saveToFile();
 
+    // A visitor socket cannot impersonate the admin
+    const fromAdmin = socket.isAdmin && data.from === 'admin';
+    msg.from = fromAdmin ? 'admin' : 'client';
+
     // Send to the target user room
-    if (data.from === 'admin') {
+    if (fromAdmin) {
       io.to(`user:${uuid}`).emit('chat:message', msg);
     }
-    // Broadcast to all admins too
-    io.emit('chat:message', msg);
+    // Broadcast to admins
+    io.to('admins_room').emit('chat:message', msg);
   });
 
   // ==================== Admin Events ====================
   socket.on('admin:getConnectedUsers', (data, callback) => {
+    if (!requireAdmin()) return;
     const users = Object.values(db.connectedUsers).filter(u => u.userType !== 'admin').map(u => ({
       uuid: u.uuid,
       userId: u.uuid,
@@ -697,6 +773,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('admin:getChatHistory', (data, callback) => {
+    if (!requireAdmin()) return;
     const uuid = data?.uuid || data?.userId;
     const history = uuid ? (db.chatMessages[uuid] || []) : {};
     if (typeof callback === 'function') callback(history);
@@ -704,6 +781,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('admin:getUpdates', (data, callback) => {
+    if (!requireAdmin()) return;
     const updates = {
       connectedUsers: Object.values(db.connectedUsers).filter(u => u.userType !== 'admin'),
       formSubmissions: db.formSubmissions.slice(-50),
@@ -717,6 +795,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('admin:getUsersWithSubmissions', (data, callback) => {
+    if (!requireAdmin()) return;
     const usersMap = {};
 
     // First add all users from init
@@ -804,6 +883,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('admin:blockUser', (data) => {
+    if (!requireAdmin()) return;
     const { uuid, userId, ip, reason } = data || {};
     const targetUuid = uuid || userId;
 
@@ -823,30 +903,34 @@ io.on('connection', (socket) => {
     }
 
     socket.emit('admin:blockUser:success', { uuid: targetUuid, ip, reason });
-    io.emit('admin:userBlocked', { uuid: targetUuid, userId: targetUuid, ip, reason });
+    io.to('admins_room').emit('admin:userBlocked', { uuid: targetUuid, userId: targetUuid, ip, reason });
   });
 
   socket.on('admin:getBlockedIps', (data, callback) => {
+    if (!requireAdmin()) return;
     const ips = db.blockedIps.map(b => typeof b === 'string' ? { ip: b } : b);
     if (typeof callback === 'function') callback({ ips });
     else socket.emit('admin:blockedIps', { ips });
   });
 
   socket.on('admin:unblockIp', (data) => {
+    if (!requireAdmin()) return;
     const { ip } = data || {};
     const ipStr = String(ip).trim();
     db.blockedIps = db.blockedIps.filter(b => {
       const bIp = typeof b === 'string' ? b : b.ip;
       return String(bIp).trim() !== ipStr;
     });
+    saveToFile();
     socket.emit('admin:unblockIp:success', { ip: ipStr });
-    io.emit('admin:blockedIps:unblocked', { ip: ipStr });
+    io.to('admins_room').emit('admin:blockedIps:unblocked', { ip: ipStr });
   });
 
   // ==================== FIXED: admin:redirectUser ====================
   // Admin sends: { userId, uuid, page, pageName }
   // Frontend expects: { page, pageName } on 'admin:redirect'
   socket.on('admin:redirectUser', (data) => {
+    if (!requireAdmin()) return;
     const { uuid, userId, url, page, pageName } = data || {};
     const targetUuid = uuid || userId;
     if (targetUuid) {
@@ -857,7 +941,7 @@ io.on('connection', (socket) => {
         db.connectedUsers[targetUuid].isWaiting = false;
         db.connectedUsers[targetUuid].waitingFormType = null;
         db.connectedUsers[targetUuid].currentPage = pageName || page || '';
-        io.emit('user:statusUpdate', {
+        io.to('admins_room').emit('user:statusUpdate', {
           uuid: targetUuid,
           userId: targetUuid,
           socketId: db.connectedUsers[targetUuid].socketId,
@@ -871,6 +955,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('admin:archiveUser', (data) => {
+    if (!requireAdmin()) return;
     const { uuid, userId } = data || {};
     const targetUuid = uuid || userId;
     if (targetUuid && !db.archivedUsers.find(u => u.uuid === targetUuid)) {
@@ -882,31 +967,36 @@ io.on('connection', (socket) => {
       });
     }
     saveToFile();
-    io.emit('admin:userArchived', { uuid: targetUuid, userId: targetUuid });
+    io.to('admins_room').emit('admin:userArchived', { uuid: targetUuid, userId: targetUuid });
   });
 
   socket.on('admin:unarchiveUser', (data) => {
+    if (!requireAdmin()) return;
     const { uuid, userId } = data || {};
     const targetUuid = uuid || userId;
     db.archivedUsers = db.archivedUsers.filter(u => u.uuid !== targetUuid);
     saveToFile();
-    io.emit('admin:userUnarchived', { uuid: targetUuid, userId: targetUuid });
+    io.to('admins_room').emit('admin:userUnarchived', { uuid: targetUuid, userId: targetUuid });
   });
 
   socket.on('admin:getArchivedUsers', (data, callback) => {
+    if (!requireAdmin()) return;
     if (typeof callback === 'function') callback(db.archivedUsers);
     else socket.emit('admin:archivedUsers', db.archivedUsers);
   });
 
   socket.on('admin:markUserAsViewed', (data) => {
-    io.emit('admin:userViewed', data);
+    if (!requireAdmin()) return;
+    io.to('admins_room').emit('admin:userViewed', data);
   });
 
   socket.on('admin:markUserAsUnviewed', (data) => {
-    io.emit('admin:userUnviewed', data);
+    if (!requireAdmin()) return;
+    io.to('admins_room').emit('admin:userUnviewed', data);
   });
 
   socket.on('admin:deleteUserSession', (data) => {
+    if (!requireAdmin()) return;
     const { uuid, userId } = data || {};
     const targetUuid = uuid || userId;
     if (targetUuid) {
@@ -927,13 +1017,14 @@ io.on('connection', (socket) => {
     }
     saveToFile();
     console.log('[admin:deleteUserSession] Deleted user:', targetUuid);
-    io.emit('admin:deleteUserSession', { uuid: targetUuid, userId: targetUuid });
+    io.to('admins_room').emit('admin:deleteUserSession', { uuid: targetUuid, userId: targetUuid });
     // Also emit userArchived event so frontend removes from k.current
-    io.emit('admin:userArchived', { uuid: targetUuid, userId: targetUuid });
+    io.to('admins_room').emit('admin:userArchived', { uuid: targetUuid, userId: targetUuid });
     broadcastConnectedUsers();
   });
 
   socket.on('admin:deleteMultipleUserSessions', (data) => {
+    if (!requireAdmin()) return;
     const { uuids, userIds } = data || {};
     // Support both formats: uuids as array of strings, or userIds as array of objects
     let targetUuids = [];
@@ -965,15 +1056,16 @@ io.on('connection', (socket) => {
     }
     saveToFile();
     console.log('[admin:deleteMultipleUserSessions] Deleted users:', targetUuids);
-    io.emit('admin:deleteMultipleUserSessions', { uuids: targetUuids });
+    io.to('admins_room').emit('admin:deleteMultipleUserSessions', { uuids: targetUuids });
     // Emit userArchived for each deleted user so frontend removes from k.current
     targetUuids.forEach(uuid => {
-      io.emit('admin:userArchived', { uuid, userId: uuid });
+      io.to('admins_room').emit('admin:userArchived', { uuid, userId: uuid });
     });
     broadcastConnectedUsers();
   });
 
   socket.on('admin:deleteConnectedUser', (data) => {
+    if (!requireAdmin()) return;
     const { uuid, userId } = data || {};
     const targetUuid = uuid || userId;
     if (targetUuid) {
@@ -988,23 +1080,26 @@ io.on('connection', (socket) => {
     console.log('[admin:deleteConnectedUser] Deleted user:', targetUuid);
     socket.emit('admin:deleteConnectedUser:success', { uuid: targetUuid });
     // Also emit userArchived event so frontend removes from k.current
-    io.emit('admin:userArchived', { uuid: targetUuid, userId: targetUuid });
+    io.to('admins_room').emit('admin:userArchived', { uuid: targetUuid, userId: targetUuid });
     broadcastConnectedUsers();
   });
 
   socket.on('admin:reportUser', (data) => {
-    io.emit('admin:reportUser', data);
+    if (!requireAdmin()) return;
+    io.to('admins_room').emit('admin:reportUser', data);
   });
 
   socket.on('admin:getSiteSettings', (data, callback) => {
+    if (!requireAdmin()) return;
     if (typeof callback === 'function') callback(db.siteSettings);
     else socket.emit('admin:siteSettings', db.siteSettings);
   });
 
   socket.on('admin:updateSiteSettings', (data) => {
+    if (!requireAdmin()) return;
     Object.assign(db.siteSettings, data);
     saveToFile();
-    io.emit('admin:siteSettings', db.siteSettings);
+    io.to('admins_room').emit('admin:siteSettings', db.siteSettings);
     // Also broadcast public settings to all users
     io.emit('site:publicSettings', {
       chatEnabled: db.siteSettings.chatEnabled,
@@ -1014,11 +1109,13 @@ io.on('connection', (socket) => {
   });
 
   socket.on('admin:getPreferences', (data, callback) => {
+    if (!requireAdmin()) return;
     if (typeof callback === 'function') callback(db.preferences);
     else socket.emit('admin:preferences', db.preferences);
   });
 
   socket.on('admin:addPreference', (data) => {
+    if (!requireAdmin()) return;
     const { type, id } = data || {};
     if (type && id) {
       if (!db.preferences[type]) db.preferences[type] = [];
@@ -1027,19 +1124,21 @@ io.on('connection', (socket) => {
       }
     }
     saveToFile();
-    io.emit('admin:preferences', db.preferences);
+    io.to('admins_room').emit('admin:preferences', db.preferences);
   });
 
   socket.on('admin:removePreference', (data) => {
+    if (!requireAdmin()) return;
     const { type, id } = data || {};
     if (type && id && db.preferences[type]) {
       db.preferences[type] = db.preferences[type].filter(p => p !== id);
     }
     saveToFile();
-    io.emit('admin:preferences', db.preferences);
+    io.to('admins_room').emit('admin:preferences', db.preferences);
   });
 
   socket.on('admin:clearAllData', () => {
+    if (!requireAdmin()) return;
     db.formSubmissions = [];
     db.chatMessages = {};
     db.connectedUsers = {};
@@ -1048,9 +1147,10 @@ io.on('connection', (socket) => {
     db.blockedIps = [];
     db.liveUpdates = [];
     db.preferences = { viewed: [], bookmarked: [], completed: [] };
+    db.sessions = {};
     saveToFile();
     socket.emit('admin:clearAllData:success', { success: true });
-    io.emit('admin:clearAllData:success', { success: true });
+    io.to('admins_room').emit('admin:clearAllData:success', { success: true });
     broadcastConnectedUsers();
   });
 
@@ -1059,6 +1159,7 @@ io.on('connection', (socket) => {
   // OLD BUG: was looking for data.id instead of data.formId
   // NEW: finds by formId, applies update, AND sends action events to user
   socket.on('admin:updateFormSubmission', (data) => {
+    if (!requireAdmin()) return;
     const { formId, id, userId, uuid, update, action, actionType } = data || {};
     const searchId = formId || id;
     const targetUuid = uuid || userId;
@@ -1082,8 +1183,8 @@ io.on('connection', (socket) => {
 
       // Send success back to admin
       socket.emit('admin:updateFormSubmission:success', sub);
-      // Broadcast updated submission to all (admin panel updates)
-      io.emit('form:submission', sub);
+      // Broadcast updated submission to admins only (admin panel updates)
+      io.to('admins_room').emit('form:submission', sub);
 
       // ==================== Send action events to user ====================
       // Determine the action based on the update fields
@@ -1149,7 +1250,7 @@ io.on('connection', (socket) => {
         db.connectedUsers[waitingUuid].currentPage = '';
         console.log('[admin:updateFormSubmission] Removed waiting state for', waitingUuid);
         // Send status update to admins to remove the waiting indicator
-        io.emit('user:statusUpdate', {
+        io.to('admins_room').emit('user:statusUpdate', {
           uuid: waitingUuid,
           userId: waitingUuid,
           socketId: db.connectedUsers[waitingUuid].socketId,
@@ -1205,7 +1306,7 @@ io.on('connection', (socket) => {
         db.connectedUsers[targetUuid].waitingFormType = null;
             db.connectedUsers[targetUuid].currentPage = '';
             console.log('[nafath:code] Removed waiting state for', targetUuid);
-            io.emit('user:statusUpdate', {
+            io.to('admins_room').emit('user:statusUpdate', {
               uuid: targetUuid,
               userId: targetUuid,
               socketId: db.connectedUsers[targetUuid].socketId,
@@ -1232,7 +1333,7 @@ io.on('connection', (socket) => {
         db.connectedUsers[socket.uuid].isOnline = false;
         db.connectedUsers[socket.uuid].disconnectedAt = new Date().toISOString();
       }
-      io.emit('user:statusUpdate', { uuid: socket.uuid, userId: socket.uuid, status: 'offline' });
+      io.to('admins_room').emit('user:statusUpdate', { uuid: socket.uuid, userId: socket.uuid, status: 'offline' });
       broadcastConnectedUsers();
       const disconnectedUuid = socket.uuid;
       setTimeout(() => {
