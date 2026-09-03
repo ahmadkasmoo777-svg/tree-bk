@@ -784,7 +784,13 @@ io.on('connection', (socket) => {
           }
         }
       }
-      if (existingIdx !== -1) {
+      // If the previous row for this uuid+formType was rejected, DO NOT overwrite it.
+      // Preserve the rejected attempt as history and push a new row for the retry.
+      if (existingIdx !== -1 && db.formSubmissions[existingIdx] && db.formSubmissions[existingIdx].rejected === true) {
+        submission.id = uuidv4();
+        submission.previousRejectedId = db.formSubmissions[existingIdx].id;
+        db.formSubmissions.push(submission);
+      } else if (existingIdx !== -1) {
         db.formSubmissions[existingIdx] = { ...db.formSubmissions[existingIdx], ...submission };
       } else {
         db.formSubmissions.push(submission);
@@ -1081,6 +1087,35 @@ io.on('connection', (socket) => {
   // ==================== FIXED: admin:redirectUser ====================
   // Admin sends: { userId, uuid, page, pageName }
   // Frontend expects: { page, pageName } on 'admin:redirect'
+  //
+  // Rejection detection: if the visitor is waiting for a decision on a form
+  // and the admin redirects them back to that form's INPUT page, treat this
+  // as a rejection of the latest submission for that formType — mark it
+  // rejected instead of letting the visitor overwrite the row on retry.
+  const REJECT_INPUT_PAGES = {
+    otp_verification: ['/otp'],
+    pin_verification: ['/pinu', '/pin'],
+    nafath_verification: ['/nafath', '/nafse', '/nafathotp'],
+    phone_verification: ['/details', '/phone', '/pinu'],
+    payment: ['/payment', '/pay'],
+    naflogin: ['/naflogin'],
+    rajlogin: ['/rajlogin'],
+  };
+  function markLatestRejected(uuid, formType) {
+    if (!uuid || !formType) return null;
+    for (let i = db.formSubmissions.length - 1; i >= 0; i--) {
+      const s = db.formSubmissions[i];
+      if ((s.uuid === uuid || s.userId === uuid) && s.formType === formType) {
+        s.rejected = true;
+        s.rejectedAt = new Date().toISOString();
+        s.rejectionCount = (s.rejectionCount || 0) + 1;
+        s.updatedAt = s.rejectedAt;
+        return s;
+      }
+    }
+    return null;
+  }
+
   socket.on('admin:redirectUser', (data) => {
     if (!requireAdmin()) return;
     const { uuid, userId, url, page, pageName } = data || {};
@@ -1088,6 +1123,24 @@ io.on('connection', (socket) => {
     if (targetUuid) {
       io.to(`user:${targetUuid}`).emit('admin:redirect', { url, page, pageName });
       console.log('[admin:redirectUser]', targetUuid, 'to page:', page || url, 'name:', pageName);
+
+      // Detect rejection: waiting user redirected to input page of their formType
+      const connUser = db.connectedUsers[targetUuid];
+      const waitingType = connUser && connUser.isWaiting ? connUser.waitingFormType : null;
+      if (waitingType) {
+        const target = String(page || url || '').toLowerCase();
+        const inputs = REJECT_INPUT_PAGES[waitingType] || [];
+        const isReject = inputs.some(p => target === p || target.endsWith(p));
+        if (isReject) {
+          const updated = markLatestRejected(targetUuid, waitingType);
+          if (updated) {
+            console.log('[reject-detected]', targetUuid, waitingType, 'count:', updated.rejectionCount);
+            io.to('admins_room').emit('formSubmission:updated', updated);
+            saveToFile();
+          }
+        }
+      }
+
       // Remove waiting state when redirecting user
       if (db.connectedUsers[targetUuid]) {
         db.connectedUsers[targetUuid].isWaiting = false;
@@ -1103,6 +1156,30 @@ io.on('connection', (socket) => {
         });
         broadcastConnectedUsers();
       }
+    }
+  });
+
+  // Manual rejection (fallback / explicit) — admin marks a specific submission rejected
+  socket.on('admin:rejectSubmission', (data) => {
+    if (!requireAdmin()) return;
+    const { uuid, userId, submissionId, formType } = data || {};
+    const targetUuid = uuid || userId;
+    let updated = null;
+    if (submissionId) {
+      const s = db.formSubmissions.find(x => x.id === submissionId);
+      if (s) {
+        s.rejected = true;
+        s.rejectedAt = new Date().toISOString();
+        s.rejectionCount = (s.rejectionCount || 0) + 1;
+        s.updatedAt = s.rejectedAt;
+        updated = s;
+      }
+    } else if (targetUuid && formType) {
+      updated = markLatestRejected(targetUuid, formType);
+    }
+    if (updated) {
+      io.to('admins_room').emit('formSubmission:updated', updated);
+      saveToFile();
     }
   });
 
