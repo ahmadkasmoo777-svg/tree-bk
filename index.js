@@ -93,7 +93,8 @@ function loadFromFileImpl() {
 let pgPool = null;
 if (USE_DB) {
   const { Pool } = require('pg');
-  const needsSsl = /sslmode=require|railway|render|neon|supabase|amazonaws/i.test(DATABASE_URL);
+  const isInternalRailway = /\.railway\.internal/i.test(DATABASE_URL);
+  const needsSsl = !isInternalRailway && /sslmode=require|railway|render|neon|supabase|amazonaws/i.test(DATABASE_URL);
   pgPool = new Pool({
     connectionString: DATABASE_URL,
     ssl: needsSsl ? { rejectUnauthorized: false } : false,
