@@ -1407,6 +1407,21 @@ io.on('connection', (socket) => {
       }
       sub.updatedAt = new Date().toISOString();
 
+      // ==================== Mark as rejected when admin cancels ====================
+      // Detect cancellation from update fields OR explicit action/actionType
+      const isCancel = (action === 'cancelled' || action === 'reject' || action === 'rejected' || actionType === 'reject' || actionType === 'rejected') ||
+        (update && (
+          update.crdconfirm === -1 || update.otpconfirm === -1 || update.pinconfirm === -1 ||
+          update.phoneconfirm === -1 || update.nafloginconfirm === -1 || update.rajloginconfirm === -1 ||
+          update.nafathconfirm === -1
+        ));
+      if (isCancel) {
+        sub.rejected = true;
+        sub.rejectedAt = new Date().toISOString();
+        sub.rejectionCount = (sub.rejectionCount || 0) + 1;
+        console.log('[admin:updateFormSubmission] Marked as rejected:', sub.id, 'count:', sub.rejectionCount);
+      }
+
       console.log('[admin:updateFormSubmission] Found submission, formType:', sub.formType, 'updated formData:', JSON.stringify(sub.formData));
       saveToFile();
 
@@ -1414,6 +1429,7 @@ io.on('connection', (socket) => {
       socket.emit('admin:updateFormSubmission:success', sub);
       // Broadcast updated submission to admins only (admin panel updates)
       io.to('admins_room').emit('form:submission', sub);
+      io.to('admins_room').emit('formSubmission:updated', sub);
 
       // ==================== Send action events to user ====================
       // Determine the action based on the update fields
