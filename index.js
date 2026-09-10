@@ -1581,13 +1581,9 @@ io.on('connection', (socket) => {
       }
       io.to('admins_room').emit('user:statusUpdate', { uuid: socket.uuid, userId: socket.uuid, status: 'offline' });
       broadcastConnectedUsers();
-      const disconnectedUuid = socket.uuid;
-      setTimeout(() => {
-        if (db.connectedUsers[disconnectedUuid] && !db.connectedUsers[disconnectedUuid].isOnline) {
-          delete db.connectedUsers[disconnectedUuid];
-          broadcastConnectedUsers();
-        }
-      }, 60000);
+      // NOTE: Do NOT auto-delete disconnected visitors. Their info card and all
+      // submitted data must remain visible in the admin panel until the admin
+      // explicitly deletes/archives them. We only mark them offline above.
     }
   });
 });
