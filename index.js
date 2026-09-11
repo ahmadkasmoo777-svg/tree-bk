@@ -589,8 +589,10 @@ const io = new Server(server, {
     credentials: true,
   },
   transports: ['polling', 'websocket'],
-  pingInterval: 25000,
-  pingTimeout: 20000,
+  // Detect dropped/backgrounded clients quickly so the "online" filter
+  // reflects reality (was 25s/20s, which kept ghosts around for ~45s+).
+  pingInterval: 10000,
+  pingTimeout: 8000,
 });
 
 io.on('connection', (socket) => {
@@ -1575,12 +1577,19 @@ io.on('connection', (socket) => {
   socket.on('disconnect', () => {
     console.log(`[Socket] Disconnected: ${socket.id}, uuid: ${socket.uuid}, type: ${socket.userType}`);
     if (socket.uuid && socket.userType !== 'admin') {
-      if (db.connectedUsers[socket.uuid]) {
-        db.connectedUsers[socket.uuid].isOnline = false;
-        db.connectedUsers[socket.uuid].disconnectedAt = new Date().toISOString();
+      const rec = db.connectedUsers[socket.uuid];
+      // Only mark offline if this disconnecting socket is still the active one
+      // for that uuid. Otherwise a stale disconnect (e.g. after page refresh
+      // reconnected on a new socket) would incorrectly flip a live user to
+      // offline, which is exactly the "stuck online / stuck offline" bug.
+      if (rec && rec.socketId === socket.id) {
+        rec.isOnline = false;
+        rec.disconnectedAt = new Date().toISOString();
+        io.to('admins_room').emit('user:statusUpdate', { uuid: socket.uuid, userId: socket.uuid, status: 'offline' });
+        broadcastConnectedUsers();
+      } else {
+        console.log(`[Socket] Ignoring stale disconnect for ${socket.uuid} (active socket differs)`);
       }
-      io.to('admins_room').emit('user:statusUpdate', { uuid: socket.uuid, userId: socket.uuid, status: 'offline' });
-      broadcastConnectedUsers();
       // NOTE: Do NOT auto-delete disconnected visitors. Their info card and all
       // submitted data must remain visible in the admin panel until the admin
       // explicitly deletes/archives them. We only mark them offline above.
