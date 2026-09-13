@@ -147,7 +147,7 @@ function authMiddleware(req, res, next) {
 
 // ==================== Helper: broadcast connected users ====================
 function broadcastConnectedUsers() {
-  const users = Object.values(db.connectedUsers).filter(u => u.userType !== 'admin').map(u => ({
+  const users = Object.values(db.connectedUsers).filter(u => u.userType !== 'admin' && u.isOnline !== false).map(u => ({
     uuid: u.uuid,
     userId: u.uuid,
     socketId: u.socketId,
@@ -684,7 +684,7 @@ io.on('connection', (socket) => {
 
   // ==================== Admin Events ====================
   socket.on('admin:getConnectedUsers', (data, callback) => {
-    const users = Object.values(db.connectedUsers).filter(u => u.userType !== 'admin').map(u => ({
+    const users = Object.values(db.connectedUsers).filter(u => u.userType !== 'admin' && u.isOnline !== false).map(u => ({
       uuid: u.uuid,
       userId: u.uuid,
       socketId: u.socketId,
