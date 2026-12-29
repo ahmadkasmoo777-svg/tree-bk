@@ -74,8 +74,8 @@ setInterval(saveToFile, 30000);
 
 const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production';
 const PORT = process.env.PORT || 3000;
-const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'treeadmin';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'bb2023bb';
+const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'Tree_Admin';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Bb100200@';
 
 // ==================== In-Memory Database ====================
 const db = {
